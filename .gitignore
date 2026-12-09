@@ -1,0 +1,54 @@
+# Python virtual environment
+.venv/
+
+# Modules folder
+Modules/
+
+# Python cache files
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Confidential course materials
+/data/knowledge_base/
+/data/evaluation/
+ceylon_shield_knowledge_base.zip
+shieldbot_evaluation_set.csv
+/reports/evaluation/
+/reports/final_analysis/
+
+# Generated vector databases and storage
+/storage/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Testing and build artifacts
+.pytest_cache/
+dist/
+build/
+
+# ShieldBot secrets — merge these entries into the existing project .gitignore
+.env
+.env.*
+!.env.example
+
+# Local feedback and operational logs
+/storage/feedback/
+/storage/logs/
+*.log
+
+# Local runtime and generated model/index artifacts
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+storage/chroma_db/

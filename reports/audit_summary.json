@@ -1,0 +1,57 @@
+{
+  "knowledge_base_root": "data\\knowledge_base\\ceylon_shield_knowledge_base",
+  "markdown_files_including_readme": 27,
+  "documents_excluding_readme": 26,
+  "top_level_document_folders": [
+    "00_company",
+    "01_motor",
+    "02_health",
+    "03_life",
+    "04_home",
+    "05_travel",
+    "06_claims",
+    "07_customer_service",
+    "08_internal"
+  ],
+  "folder_count": 9,
+  "status_counts": {
+    "active": 25,
+    "superseded": 1
+  },
+  "audience_counts": {
+    "public": 24,
+    "internal": 2
+  },
+  "product_counts": {
+    "general": 12,
+    "motor": 4,
+    "health": 4,
+    "life": 3,
+    "home": 1,
+    "travel": 2
+  },
+  "document_type_counts": {
+    "branch_info": 1,
+    "company_info": 1,
+    "contact_info": 1,
+    "premium_table": 4,
+    "policy_terms": 7,
+    "checklist": 1,
+    "claims_procedure": 4,
+    "service_standard": 1,
+    "procedure": 1,
+    "faq": 1,
+    "policy_rules": 2,
+    "internal_handbook": 1,
+    "internal_guideline": 1
+  },
+  "documents_with_tables": 23,
+  "markdown_table_blocks": 42,
+  "table_data_rows": 199,
+  "heading_count": 140,
+  "unique_doc_ids": 26,
+  "duplicate_doc_ids": {},
+  "broken_document_references": [],
+  "warning_count": 0,
+  "warnings": []
+}
