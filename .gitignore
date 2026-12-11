@@ -44,6 +44,9 @@ build/
 /storage/feedback/
 /storage/logs/
 *.log
+*.log
+*.sqlite
+*.sqlite3
 
 # Local runtime and generated model/index artifacts
 .venv/

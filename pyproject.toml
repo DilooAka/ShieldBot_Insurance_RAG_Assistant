@@ -5,13 +5,17 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "chromadb>=1.5.9",
+    "chromadb>=0.5,<2.0",
     "gradio>=6.0,<7.0",
-    "openai>=3.65.0",
-    "python-dotenv>=1.2.4",
-    "pyyaml>=6.0.4",
-    "rank-bm25>=0.2.2",
-    "sentence-transformers>=6.3.0",
+    "ipykernel>=6.29,<7.0",
+    "numpy>=1.26,<3.0",
+    "openai>=1.40,<3.0",
+    "pandas>=2.0,<4.0",
+    "plotly>=5.20,<7.0",
+    "python-dotenv>=1.0,<2.0",
+    "pyyaml>=6.0,<7.0",
+    "rank-bm25>=0.2.2,<0.3",
+    "sentence-transformers>=3.0,<6.0",
 ]
 
 [project.scripts]

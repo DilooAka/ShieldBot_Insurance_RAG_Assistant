@@ -45,6 +45,14 @@ _INTRODUCTION_PATTERN = re.compile(
     r"[\s.!?]*$",
     re.IGNORECASE,
 )
+_MIXED_INTRODUCTION_PATTERN = re.compile(
+    rf"^(?:(?:{_GREETING})[\s,!.:-]*)?"
+    r"(?:i\s+am|i'm|my\s+name\s+is|my\s+name['’]s|call\s+me)\s+"
+    r"(?P<name>[A-Za-z][A-Za-z'’\-]{0,30}(?:\s+[A-Za-z][A-Za-z'’\-]{0,30}){0,2})"
+    r"(?:\s*[,;:]\s*|\s+(?:and|but)\s+|[.!?]\s+)"
+    r"(?P<request>\S.*)$",
+    re.IGNORECASE,
+)
 _GREETING_PATTERN = re.compile(rf"^(?:{_GREETING})[\s,!.?]*$", re.IGNORECASE)
 _GRATITUDE_PATTERN = re.compile(
     r"^(?:thanks?(?:\s+(?:a\s+lot|so\s+much))?|thank\s+you(?:\s+so\s+much)?|"
@@ -193,6 +201,31 @@ class ConversationIntentRouter:
             )
 
         return None
+
+    def extract_introduction_prefix(self, message: str) -> tuple[str, str] | None:
+        """Extract a short customer introduction before a substantive request.
+
+        The normal ``route`` method continues to return ``None`` for mixed
+        messages so the actual insurance question is never swallowed as small
+        talk. The service can use this helper to acknowledge the customer's
+        name and still run the request through guardrails and grounded RAG.
+        """
+        if not isinstance(message, str) or not message.strip():
+            return None
+        clean = " ".join(message.strip().split())
+        match = _MIXED_INTRODUCTION_PATTERN.fullmatch(clean)
+        if not match:
+            return None
+        name = self._clean_name(match.group("name"))
+        request = match.group("request").strip()
+        if not name or not request:
+            return None
+        # Avoid treating an incomplete introduction followed by a social
+        # fragment as a substantive request; standalone social routing handles
+        # the common versions separately.
+        if _SMALL_TALK_PATTERN.fullmatch(request):
+            return None
+        return name, request
 
     @staticmethod
     def _clean_name(candidate: str) -> str | None:

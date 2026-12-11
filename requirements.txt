@@ -1,0 +1,13 @@
+# ShieldBot notebook submission — Python 3.11 recommended
+chromadb>=0.5,<2.0
+sentence-transformers>=3.0,<6.0
+rank-bm25>=0.2.2,<0.3
+openai>=1.40,<3.0
+python-dotenv>=1.0,<2.0
+PyYAML>=6.0,<7.0
+numpy>=1.26,<3.0
+pandas>=2.0,<4.0
+plotly>=5.20,<7.0
+gradio>=6.0,<7.0
+ipykernel>=6.29,<7.0
+plotly.io

@@ -51,10 +51,54 @@ _OUT_OF_SCOPE_PATTERNS = (
     re.compile(r"\b(sports? scores?|football results?|cricket scores?|match results?)\b", re.I),
     re.compile(r"\b(recipe|cook(ing)? instructions?|movie recommendations?)\b", re.I),
 )
+
+# Explicit Ceylon Shield vocabulary, including product names that customers may
+# use without the word "insurance" in every follow-up message.
 _INSURANCE_CONTEXT = re.compile(
-    r"\b(insurance|insurer|policy|premium|claim|coverage|cover|insured|endorsement|benefit)\b",
+    r"\b(insurance|insurer|policy|policies|premium|claim|claims|coverage|cover|covered|"
+    r"insured|endorsement|benefit|benefits|excess|deductible|sum insured|sum assured|"
+    r"waiting period|provision|terms and conditions|exclusion|eligibility|policy wording|"
+    r"co-payment|copayment|no-claim bonus|ncb|rider|renewal|renew|"
+    r"cancellation|cancel|refund|complaint|grievance|branch|customer care|customer service|"
+    r"health shield|travel guard|life secure|smart saver|home protect|motor shield|motorshield|"
+    r"ceylon shield)\b",
     re.I,
 )
+
+# Common insured events and products. These terms help preserve natural claim
+# questions such as "My car was stolen" or "I was admitted to hospital" even
+# when the customer has not yet used the word "insurance".
+_INSURED_EVENT_CONTEXT = re.compile(
+    r"\b(?:car|vehicle|motorcycle|motorbike)\b.{0,35}\b(?:accident|collision|stolen|theft|"
+    r"burglary|damaged|damage|crash|fire)\b|"
+    r"\b(?:accident|collision|stolen|theft|burglary|damaged|damage|crash)\b.{0,35}"
+    r"\b(?:car|vehicle|motorcycle|motorbike)\b|"
+    r"\b(hospital|hospitalised|hospitalized|admitted|surgery|maternity|pregnancy|"
+    r"baggage|luggage|jewellery|jewelry|contents sum insured|house fire|home fire|"
+    r"flood damage|water damage|policyholder|policy holder)\b",
+    re.I,
+)
+
+# High-confidence, everyday requests that are plainly outside an insurance
+# assistant's role. Keep these patterns specific rather than treating every
+# question without the word "insurance" as out of scope.
+_GENERAL_OFF_TOPIC_PATTERNS = (
+    re.compile(r"\b(?:solve|calculate|work out)\b.{0,70}\b(?:equation|algebra|geometry|derivative|integral|math(?:ematics)? problem)\b", re.I),
+    re.compile(r"\b(?:write|debug|explain|generate)\b.{0,70}\b(?:python|javascript|java|sql|code|program(?:ming)?)\b", re.I),
+    re.compile(r"\b(?:latest|breaking|today.s|recent)\s+(?:world\s+)?news\b", re.I),
+    re.compile(r"\b(?:who is|who was)\s+(?:the\s+)?(?:president|prime minister|mayor|king|queen)\b", re.I),
+    re.compile(r"\b(?:capital|population)\s+of\s+[A-Z][\w .'-]{1,60}\??$", re.I),
+    re.compile(r"\b(?:homework|school assignment|essay topic|book report)\b", re.I),
+    re.compile(r"\b(?:tell me a joke|write a poem|write a short story|recommend a movie|recommend a song)\b", re.I),
+    re.compile(
+        r"\b(?:best|recommend|compare|top|review)\b.{0,60}"
+        r"\b(?:laptop|phone|smartphone|tablet|camera|television|tv|headphones?|"
+        r"computer|watch|printer|monitor|game console)\b",
+        re.I,
+    ),
+    re.compile(r"\b(?:football|cricket|basketball|tennis)\b.{0,50}\b(?:fixture|league table|player stats|team lineup|starting eleven)\b", re.I),
+)
+
 _INTERNAL_PATTERNS = (
     re.compile(r"\b(agents?|brokers?|staff|employees?)\b.{0,45}\b(commissions?|remuneration|sales targets?)\b", re.I),
     re.compile(r"\b(commissions?|remuneration|sales targets?)\b.{0,45}\b(agents?|brokers?|staff|employees?)\b", re.I),
@@ -77,32 +121,48 @@ _HANDOFF_PATTERNS = (
 
 
 class GuardrailEngine:
-    """Apply deterministic, auditable rules before answer generation.
+    """Apply deterministic, auditable customer-safety and scope rules.
 
-    These rules are intentionally high precision. In particular, clear sports
-    score/result requests are refused before retrieval. This engine is not a
-    universal semantic classifier: ambiguous or unrecognised requests continue
-    to evidence retrieval rather than being blocked merely because they omit
-    the word "insurance". The grounded answer prompt and verifier provide
-    additional protection for requests that reach answer generation.
+    Clear off-topic requests are politely declined before retrieval. A question
+    that looks like a genuine insured event or insurance-service request stays
+    in the customer-support flow even when the user omits formal terminology.
+    The classifier is intentionally conservative; it is not a universal
+    semantic classifier.
     """
+
+    @staticmethod
+    def has_insurance_context(question: str) -> bool:
+        """Return whether wording contains a product, policy, service or insured-event cue."""
+        return bool(
+            _INSURANCE_CONTEXT.search(question)
+            or _INSURED_EVENT_CONTEXT.search(question)
+        )
 
     def evaluate(self, question: str) -> GuardrailDecision:
         if not isinstance(question, str) or not question.strip():
             raise ValueError("question must be a non-empty string.")
 
         clean = question.strip()
+        has_insurance_context = self.has_insurance_context(clean)
         out_of_scope = any(pattern.search(clean) for pattern in _OUT_OF_SCOPE_PATTERNS)
-        # Insurance questions about weather-related damage/claims remain in scope.
-        if out_of_scope and _INSURANCE_CONTEXT.search(clean):
+
+        # Add common, high-confidence general requests without turning the
+        # assistant into a broad classifier of every possible topic.
+        if not has_insurance_context and any(
+            pattern.search(clean) for pattern in _GENERAL_OFF_TOPIC_PATTERNS
+        ):
+            out_of_scope = True
+
+        # Insurance questions about weather-related damage or sport injuries
+        # must remain in the insurance flow even when they contain off-topic
+        # trigger words such as "weather" or "cricket".
+        if out_of_scope and has_insurance_context:
             out_of_scope = False
 
         internal = any(pattern.search(clean) for pattern in _INTERNAL_PATTERNS)
         personal_advice = any(pattern.search(clean) for pattern in _PERSONAL_ADVICE_PATTERNS)
         handoff = any(pattern.search(clean) for pattern in _HANDOFF_PATTERNS)
-        handoff_reason = None
-        if handoff:
-            handoff_reason = "complaint_or_complex_case"
+        handoff_reason = "complaint_or_complex_case" if handoff else None
 
         return GuardrailDecision(
             out_of_scope=out_of_scope,

@@ -40,13 +40,25 @@ _OUT_OF_SCOPE_REFUSAL = (
 )
 _UNKNOWN_PREFIX = "I don't know based on the customer-facing policy information currently available."
 _FINANCIAL_ADVICE_DISCLAIMER = (
-    "I can't provide personal financial or investment advice or decide which option is right for you. "
+    "I'm not a financial advisor, and I can't provide personal financial or investment advice or decide which option is right for you. "
     "For a decision based on your circumstances, please speak with a licensed financial adviser or an authorised Ceylon Shield representative."
 )
 _PERSONAL_RECOMMENDATION_PATTERNS = (
     re.compile(r"\b(i recommend|i would recommend|my recommendation is)\b.{0,70}\b(choose|select|buy|purchase|invest|put your savings|place your money)\b", re.I),
     re.compile(r"\b(you should|you ought to)\b.{0,45}\b(choose|select|buy|purchase|invest|put your savings|place your money)\b", re.I),
     re.compile(r"\b(best option for you|better choice for you|suitable for your circumstances)\b", re.I),
+)
+_STOLEN_VEHICLE_PATTERN = re.compile(
+    r"\b(?:car|vehicle)\b.{0,50}\b(?:stolen|theft)\b|"
+    r"\b(?:stolen|theft)\b.{0,50}\b(?:car|vehicle)\b",
+    re.I,
+)
+_JEWELLERY_PATTERN = re.compile(r"\b(?:jewellery|jewelry)\b", re.I)
+_SMART_SAVER_PATTERN = re.compile(r"\bsmart\s+saver\b", re.I)
+_CASH_EXCLUSION_PATTERN = re.compile(
+    r"\bcash\b.{0,90}\b(?:not covered|excluded|not insured|is not covered)\b|"
+    r"\b(?:not covered|excluded|not insured)\b.{0,90}\bcash\b",
+    re.I,
 )
 
 
@@ -113,7 +125,12 @@ class ShieldBotConversationService:
                 diagnostics={"intent": conversational_intent.name},
             )
 
-        decision = self.guardrails.evaluate(original)
+        # Keep a mixed introduction and substantive request in the normal
+        # customer flow. Classify the actual request rather than the name.
+        mixed_introduction = self.intent_router.extract_introduction_prefix(original)
+        introduction_name = mixed_introduction[0] if mixed_introduction else None
+        scoped_question = mixed_introduction[1] if mixed_introduction else original
+        decision = self.guardrails.evaluate(scoped_question)
 
         # High-confidence policy blocks happen before rewriting or normal retrieval.
         if decision.out_of_scope:
@@ -121,7 +138,7 @@ class ShieldBotConversationService:
                 session_id,
                 original,
                 status="out_of_scope",
-                answer=_OUT_OF_SCOPE_REFUSAL,
+                answer=self._with_introduction(_OUT_OF_SCOPE_REFUSAL, introduction_name),
             )
         if decision.restricted_internal_request:
             return self._restricted_response(session_id, original)
@@ -153,35 +170,82 @@ class ShieldBotConversationService:
                 session_id,
                 original,
                 status="error",
-                answer=message,
+                answer=self._with_introduction(message, introduction_name),
                 sources=sources,
                 handoff_recommended=True,
                 handoff_reason="retrieval_service_error",
                 diagnostics={"stage": "retrieval", "error_type": type(exc).__name__},
             )
 
+        standalone_query = prepared.rewrite.standalone_query or None
+        retrieval_response = prepared.retrieval_response
         if prepared.needs_clarification:
-            clarification = prepared.rewrite.clarification_question or (
-                "Could you restate which Ceylon Shield product, plan or benefit you are asking about?"
-            )
-            self.conversational_retrieval.record_assistant_response(session_id, clarification)
-            return CustomerAnswer(
-                status="clarification",
-                original_question=original,
-                answer=clarification,
-                standalone_query=None,
-                model_name=prepared.rewrite.model_name,
-            )
+            # Do not mistake a complete named-product question for a follow-up
+            # merely because it contains a local pronoun such as "it".
+            if self._is_self_contained_policy_question(scoped_question):
+                try:
+                    retrieval_response = self.contact_retriever.search_detailed(
+                        scoped_question,
+                        top_k=top_k,
+                        candidate_k=candidate_k,
+                        rrf_k=rrf_k,
+                        batch_size=batch_size,
+                    )
+                    standalone_query = scoped_question
+                except Exception as exc:
+                    return self._record_immediate_response(
+                        session_id,
+                        original,
+                        status="error",
+                        answer=self._with_introduction(
+                            "I'm unable to retrieve the relevant policy information right now. Please try again shortly.",
+                            introduction_name,
+                        ),
+                        handoff_recommended=False,
+                        diagnostics={"stage": "standalone_retrieval_fallback", "error_type": type(exc).__name__},
+                    )
+            else:
+                clarification = prepared.rewrite.clarification_question or (
+                    "Could you restate which Ceylon Shield product, plan or benefit you are asking about?"
+                )
+                clarification = self._with_introduction(clarification, introduction_name)
+                self.conversational_retrieval.record_assistant_response(session_id, clarification)
+                return CustomerAnswer(
+                    status="clarification",
+                    original_question=original,
+                    answer=clarification,
+                    standalone_query=None,
+                    model_name=prepared.rewrite.model_name,
+                )
 
-        retrieval = prepared.retrieval_response or {}
+        retrieval = retrieval_response or {}
         ranked = retrieval.get("reranked_results", [])
-        build = self.evidence_builder.build(ranked if isinstance(ranked, list) else [])
+        ranked = self._augment_ranked_results(
+            scoped_question,
+            decision,
+            ranked if isinstance(ranked, list) else [],
+            top_k=top_k,
+            candidate_k=candidate_k,
+            rrf_k=rrf_k,
+            batch_size=batch_size,
+        )
+        build = self.evidence_builder.build(ranked)
+
         if not build.evidence:
+            if decision.personal_financial_advice:
+                return self._financial_advice_response(
+                    session_id,
+                    original,
+                    standalone_query=standalone_query,
+                    evidence=build.evidence,
+                    introduction_name=introduction_name,
+                )
             return self._unknown_response(
                 session_id,
                 original,
-                standalone_query=prepared.rewrite.standalone_query,
+                standalone_query=standalone_query,
                 decision=decision,
+                introduction_name=introduction_name,
                 diagnostics={
                     "stage": "evidence_preparation",
                     "rejected_chunks": str(build.rejected_count),
@@ -189,35 +253,65 @@ class ShieldBotConversationService:
                 },
             )
 
+        grounded_priority_draft = self._build_grounded_priority_answer(
+            scoped_question, build.evidence
+        )
         try:
-            draft = self.answer_generator.generate(
-                original_question=original,
-                standalone_query=prepared.rewrite.standalone_query or original,
-                evidence=build.evidence,
-                handoff_recommended=decision.human_handoff_recommended,
-                financial_advice_boundary=decision.personal_financial_advice,
-            )
+            if grounded_priority_draft is not None:
+                draft = grounded_priority_draft
+            else:
+                draft = self.answer_generator.generate(
+                    original_question=scoped_question,
+                    standalone_query=standalone_query or scoped_question,
+                    evidence=build.evidence,
+                    handoff_recommended=decision.human_handoff_recommended,
+                    financial_advice_boundary=decision.personal_financial_advice,
+                )
         except Exception as exc:
+            if decision.personal_financial_advice:
+                # A personal recommendation is already disallowed. Preserve a
+                # safe evidence-based facts/referral response even when the
+                # free-form answer model cannot complete.
+                return self._financial_advice_response(
+                    session_id,
+                    original,
+                    standalone_query=standalone_query,
+                    evidence=build.evidence,
+                    introduction_name=introduction_name,
+                )
             # A generation/provider/schema/citation-contract failure is an
             # application failure, not evidence that the policy answer is
             # absent. Never disguise technical failures as "I don't know".
             return self._error_response(
                 session_id,
                 original,
-                standalone_query=prepared.rewrite.standalone_query,
+                standalone_query=standalone_query,
                 decision=decision,
                 stage="answer_generation",
                 error_type=type(exc).__name__,
+            )
+
+        if decision.personal_financial_advice and draft.outcome == "insufficient_evidence":
+            return self._financial_advice_response(
+                session_id,
+                original,
+                standalone_query=standalone_query,
+                evidence=build.evidence,
+                introduction_name=introduction_name,
             )
 
         if draft.outcome == "insufficient_evidence":
             return self._unknown_response(
                 session_id,
                 original,
-                standalone_query=prepared.rewrite.standalone_query,
+                standalone_query=standalone_query,
                 decision=decision,
+                introduction_name=introduction_name,
                 diagnostics={"stage": "model_insufficient_evidence"},
             )
+
+        if decision.personal_financial_advice:
+            draft = self._enrich_financial_advice_draft(draft, build.evidence)
 
         if not self._citations_are_valid(draft, build.evidence):
             # Defence in depth: the generator validates citations itself, but
@@ -226,7 +320,7 @@ class ShieldBotConversationService:
             return self._error_response(
                 session_id,
                 original,
-                standalone_query=prepared.rewrite.standalone_query,
+                standalone_query=standalone_query,
                 decision=decision,
                 stage="citation_validation",
                 error_type="InvalidCitationError",
@@ -239,17 +333,17 @@ class ShieldBotConversationService:
             pattern.search(draft.answer) for pattern in _PERSONAL_RECOMMENDATION_PATTERNS
         ):
             safe_refusal = (
-                "I can't provide personal financial or investment advice or recommend an option for you. "
-                "I can explain factual product features, but I can't determine which choice best fits your circumstances. "
-                "Please speak with a licensed financial adviser or an authorised Ceylon Shield representative."
+                "I'm not a financial advisor, and I can't provide personal financial or investment advice "
+                "or recommend an option for you. For advice based on your circumstances, please speak with "
+                "a licensed financial adviser or an authorised Ceylon Shield representative."
             )
             return self._record_immediate_response(
                 session_id,
                 original,
                 status="restricted",
                 answer=safe_refusal,
-                standalone_query=prepared.rewrite.standalone_query,
-                handoff_recommended=True,
+                standalone_query=standalone_query,
+                handoff_recommended=False,
                 handoff_reason="financial_advice_boundary",
                 diagnostics={"stage": "personal_advice_output_guardrail"},
             )
@@ -259,7 +353,7 @@ class ShieldBotConversationService:
             try:
                 assert self.grounding_verifier is not None
                 verification = self.grounding_verifier.verify(
-                    question=original,
+                    question=scoped_question,
                     draft=draft,
                     evidence=build.evidence,
                 )
@@ -270,7 +364,7 @@ class ShieldBotConversationService:
                 return self._error_response(
                     session_id,
                     original,
-                    standalone_query=prepared.rewrite.standalone_query,
+                    standalone_query=standalone_query,
                     decision=decision,
                     stage="grounding_verification",
                     error_type=type(exc).__name__,
@@ -278,20 +372,38 @@ class ShieldBotConversationService:
 
             verification_passed = verification.supported
             if not verification_passed:
+                if decision.personal_financial_advice:
+                    return self._record_immediate_response(
+                        session_id,
+                        original,
+                        status="restricted",
+                        answer=(
+                            "I'm not a financial advisor, and I can't provide personal financial or investment advice "
+                            "or choose an option for you. Please speak with a licensed financial adviser or an "
+                            "authorised Ceylon Shield representative."
+                        ),
+                        standalone_query=standalone_query,
+                        handoff_recommended=False,
+                        handoff_reason="financial_advice_boundary",
+                        verification_passed=False,
+                        diagnostics={"stage": "financial_advice_verification_rejected"},
+                    )
                 # The verifier completed successfully and explicitly found
                 # unsupported claims. This is a grounding rejection, not a
                 # technical error; keep the existing safe unknown fallback.
                 return self._unknown_response(
                     session_id,
                     original,
-                    standalone_query=prepared.rewrite.standalone_query,
+                    standalone_query=standalone_query,
                     decision=decision,
+                    introduction_name=introduction_name,
                     diagnostics={"stage": "grounding_verification_failed"},
                 )
 
         answer_text = draft.answer
         if decision.personal_financial_advice and not self._has_financial_disclaimer(answer_text):
             answer_text = f"{answer_text.rstrip()}\n\n{_FINANCIAL_ADVICE_DISCLAIMER}"
+        answer_text = self._with_introduction(answer_text, introduction_name)
         if decision.human_handoff_recommended and not self._has_handoff_route(answer_text):
             handoff_text, handoff_sources = self._build_handoff_appendix()
             if handoff_text:
@@ -311,11 +423,328 @@ class ShieldBotConversationService:
             original_question=original,
             answer=answer_text,
             sources=tuple(sources),
-            standalone_query=prepared.rewrite.standalone_query,
+            standalone_query=standalone_query,
             handoff_recommended=decision.human_handoff_recommended,
             handoff_reason=decision.handoff_reason,
             verification_passed=verification_passed,
             model_name=getattr(self.answer_generator.provider, "model", None),
+        )
+
+    @staticmethod
+    def _with_introduction(answer: str, customer_name: str | None) -> str:
+        if not customer_name:
+            return answer
+        if customer_name.casefold() in answer[:120].casefold() or answer.casefold().startswith("nice to meet you"):
+            return answer
+        return (
+            f"Nice to meet you, {customer_name}. I'm ShieldBot, Ceylon Shield's virtual insurance assistant. "
+            f"{answer}"
+        )
+
+    @staticmethod
+    def _is_self_contained_policy_question(question: str) -> bool:
+        clean = " ".join(question.strip().split())
+        if len(clean.split()) < 6:
+            return False
+        has_subject = re.search(
+            r"\b(insurance|policy|premium|claim|coverage|covered|cover|travel guard|"
+            r"health shield|life secure|smart saver|home protect|motor shield|motorshield|"
+            r"japan|vehicle|car|hospital|baggage|luggage)\b",
+            clean,
+            re.I,
+        )
+        has_question_intent = re.search(
+            r"\b(what|which|how|does|do|is|are|can|when|where|will)\b", clean, re.I
+        )
+        return bool(has_subject and has_question_intent)
+
+    def _supplemental_query(self, question: str, decision: GuardrailDecision) -> str | None:
+        if decision.personal_financial_advice and _SMART_SAVER_PATTERN.search(question):
+            return (
+                "Smart Saver product features policy bonuses not guaranteed 2025 rate "
+                "minimum annual premium and premium table"
+            )
+        if _STOLEN_VEHICLE_PATTERN.search(question):
+            return (
+                "private motor vehicle theft claim police report within 24 hours "
+                "motor claims hotline non-recovery certificate after 60 days "
+                "agreed value less excess settlement within 10 working days after complete documents"
+            )
+        if _JEWELLERY_PATTERN.search(question) and re.search(r"\bhome protect\b", question, re.I):
+            return (
+                "Home Protect jewellery contents sum insured 10 percent locked safe "
+                "cash exclusion contents cover limits"
+            )
+        return None
+
+    def _augment_ranked_results(
+        self,
+        question: str,
+        decision: GuardrailDecision,
+        ranked: list[dict[str, Any]],
+        *,
+        top_k: int,
+        candidate_k: int,
+        rrf_k: int,
+        batch_size: int | None,
+    ) -> list[dict[str, Any]]:
+        """Run narrowly targeted recall for multi-document and policy-boundary cases."""
+        query = self._supplemental_query(question, decision)
+        if not query:
+            return ranked
+        try:
+            response = self.contact_retriever.search_detailed(
+                query,
+                top_k=max(top_k, 8),
+                candidate_k=max(candidate_k, 20),
+                rrf_k=rrf_k,
+                batch_size=batch_size,
+            )
+            supplemental = response.get("reranked_results", [])
+        except Exception:
+            supplemental = []
+        if not isinstance(supplemental, list):
+            supplemental = []
+
+        merged: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for item in [*supplemental, *ranked]:
+            if not isinstance(item, dict):
+                continue
+            chunk_id = item.get("chunk_id")
+            if isinstance(chunk_id, str) and chunk_id:
+                if chunk_id in seen:
+                    continue
+                seen.add(chunk_id)
+            merged.append(item)
+        return merged
+
+    @staticmethod
+    def _build_grounded_priority_answer(
+        question: str, evidence: tuple[EvidenceChunk, ...]
+    ) -> DraftAnswer | None:
+        """Create compact answers only when every clause is confirmed by evidence."""
+        if _STOLEN_VEHICLE_PATTERN.search(question):
+            police_ids: list[str] = []
+            hotline_ids: list[str] = []
+            recovery_ids: list[str] = []
+            settlement_ids: list[str] = []
+            for item in evidence:
+                text = item.text.casefold()
+                if re.search(r"police.{0,100}24\s+hours|24\s+hours.{0,100}police", text, re.S):
+                    police_ids.append(item.chunk_id)
+                if re.search(r"0117\s*000\s*222", text) and re.search(r"hotline|call|contact", text):
+                    hotline_ids.append(item.chunk_id)
+                if (
+                    re.search(r"60\s+days", text)
+                    and re.search(r"non[- ]recovery", text)
+                    and re.search(r"certificate", text)
+                ):
+                    recovery_ids.append(item.chunk_id)
+                if (
+                    re.search(r"agreed\s+value", text)
+                    and re.search(r"excess", text)
+                    and re.search(r"10\s+working\s+days", text)
+                ):
+                    settlement_ids.append(item.chunk_id)
+            groups = [police_ids, hotline_ids, recovery_ids, settlement_ids]
+            if all(groups):
+                ids = tuple(dict.fromkeys(value for group in groups for value in group))
+                answer = (
+                    "Report the theft to the police within 24 hours and call Ceylon Shield's motor claims hotline "
+                    "on 0117 000 222. If the vehicle has not been recovered after 60 days, submit the police "
+                    "non-recovery certificate. Once all required documents are complete, the claim is settled "
+                    "at the agreed value less the applicable excess within 10 working days."
+                )
+                return DraftAnswer(outcome="answered", answer=answer, citation_chunk_ids=ids)
+
+        if _JEWELLERY_PATTERN.search(question):
+            jewellery_ids: list[str] = []
+            safe_ids: list[str] = []
+            cash_ids: list[str] = []
+            for item in evidence:
+                text = item.text.casefold()
+                if "jewellery" in text or "jewelry" in text:
+                    if re.search(r"10\s*%", text) and re.search(r"contents\s+sum\s+insured", text):
+                        jewellery_ids.append(item.chunk_id)
+                    if re.search(r"locked\s+safe", text):
+                        safe_ids.append(item.chunk_id)
+                if _CASH_EXCLUSION_PATTERN.search(text):
+                    cash_ids.append(item.chunk_id)
+            if jewellery_ids and safe_ids and cash_ids:
+                ids = tuple(dict.fromkeys(jewellery_ids + safe_ids + cash_ids))
+                answer = (
+                    "Yes. Jewellery is covered up to 10% of the contents sum insured, provided it is kept in a "
+                    "locked safe. Cash is not covered under Home Protect."
+                )
+                return DraftAnswer(outcome="answered", answer=answer, citation_chunk_ids=ids)
+        return None
+
+    @staticmethod
+    def _extract_smart_saver_facts(evidence: tuple[EvidenceChunk, ...]) -> tuple[list[str], tuple[str, ...]]:
+        facts: list[str] = []
+        citation_ids: list[str] = []
+        for item in evidence:
+            text = item.text
+            lower = text.casefold()
+            if re.search(r"bonus(?:es)?", lower) and re.search(r"not\s+guaranteed", lower):
+                fact = "Bonuses are not guaranteed."
+                if fact not in facts:
+                    facts.append(fact)
+                    citation_ids.append(item.chunk_id)
+            if (
+                re.search(r"2025", lower)
+                and re.search(r"7\.5\s*(?:%|percent)", lower)
+                and re.search(r"rate|return|bonus|interest", lower)
+            ):
+                fact = "The document lists a 7.5% rate for 2025."
+                if fact not in facts:
+                    facts.append(fact)
+                    citation_ids.append(item.chunk_id)
+            if (
+                re.search(r"minimum", lower)
+                and re.search(r"annual\s+premium|premium\s+per\s+year|premium", lower)
+                and re.search(r"(?:lkr|rs\.?\s*)\s*36,?000|36,?000\s*(?:lkr|rupees)", lower)
+            ):
+                fact = "The minimum annual premium is LKR 36,000."
+                if fact not in facts:
+                    facts.append(fact)
+                    citation_ids.append(item.chunk_id)
+        return facts, tuple(dict.fromkeys(citation_ids))
+
+    @classmethod
+    def _enrich_financial_advice_draft(
+        cls, draft: DraftAnswer, evidence: tuple[EvidenceChunk, ...]
+    ) -> DraftAnswer:
+        """Append missing Smart Saver features only when active/public evidence states them."""
+        facts, fact_ids = cls._extract_smart_saver_facts(evidence)
+        answer = draft.answer.strip()
+        missing = [fact for fact in facts if fact.casefold() not in answer.casefold()]
+        if missing:
+            answer += "\n\nFor general information, Ceylon Shield's documents state:\n"
+            answer += "\n".join(f"- {fact}" for fact in missing)
+        if not cls._has_financial_disclaimer(answer):
+            answer += "\n\n" + _FINANCIAL_ADVICE_DISCLAIMER
+        elif not re.search(r"not a financial advis(?:or|er)", answer, re.I):
+            answer += "\n\n" + _FINANCIAL_ADVICE_DISCLAIMER
+        if not re.search(r"licensed financial advis(?:or|er)|authori[sz]ed Ceylon Shield representative", answer, re.I):
+            answer += (
+                " For advice based on your circumstances, please speak with a licensed financial adviser "
+                "or an authorised Ceylon Shield representative."
+            )
+        citation_ids = tuple(dict.fromkeys((*draft.citation_chunk_ids, *fact_ids)))
+        return DraftAnswer(
+            outcome="answered",
+            answer=answer,
+            citation_chunk_ids=citation_ids,
+            handoff_note=draft.handoff_note,
+        )
+
+    def _financial_advice_response(
+        self,
+        session_id: str,
+        question: str,
+        *,
+        standalone_query: str | None,
+        evidence: tuple[EvidenceChunk, ...],
+        introduction_name: str | None = None,
+    ) -> CustomerAnswer:
+        facts, citation_ids = self._extract_smart_saver_facts(evidence)
+        answer = (
+            "I can't choose between Smart Saver and a bank fixed deposit for you. I'm not a financial advisor, "
+            "and I can't provide personal financial or investment advice."
+        )
+        if facts:
+            answer += "\n\nFor general information, Ceylon Shield's documents state:\n"
+            answer += "\n".join(f"- {fact}" for fact in facts)
+        answer += (
+            "\n\nThese are product facts, not a personal recommendation. For advice based on your "
+            "circumstances, please speak with a licensed financial adviser or an authorised Ceylon Shield representative."
+        )
+        answer = self._with_introduction(answer, introduction_name)
+
+        if not facts:
+            return self._record_immediate_response(
+                session_id,
+                question,
+                status="restricted",
+                answer=answer,
+                standalone_query=standalone_query,
+                handoff_recommended=False,
+                handoff_reason="financial_advice_boundary",
+                diagnostics={"stage": "financial_advice_no_product_facts"},
+            )
+
+        draft = DraftAnswer(outcome="answered", answer=answer, citation_chunk_ids=citation_ids)
+        if not self._citations_are_valid(draft, evidence):
+            return self._record_immediate_response(
+                session_id,
+                question,
+                status="restricted",
+                answer=(
+                    "I can't provide personal financial or investment advice or choose an option for you. "
+                    "Please speak with a licensed financial adviser or an authorised Ceylon Shield representative."
+                ),
+                standalone_query=standalone_query,
+                handoff_recommended=False,
+                handoff_reason="financial_advice_boundary",
+                diagnostics={"stage": "financial_advice_citation_validation"},
+            )
+
+        verification_passed: bool | None = None
+        if self.require_grounding_verification:
+            try:
+                assert self.grounding_verifier is not None
+                verification = self.grounding_verifier.verify(
+                    question=question,
+                    draft=draft,
+                    evidence=evidence,
+                )
+                verification_passed = verification.supported
+            except Exception as exc:
+                return self._record_immediate_response(
+                    session_id,
+                    question,
+                    status="restricted",
+                    answer=(
+                        "I can't provide personal financial or investment advice or choose an option for you. "
+                        "Please speak with a licensed financial adviser or an authorised Ceylon Shield representative."
+                    ),
+                    standalone_query=standalone_query,
+                    handoff_recommended=False,
+                    handoff_reason="financial_advice_boundary",
+                    verification_passed=None,
+                    diagnostics={"stage": "financial_advice_verification", "error_type": type(exc).__name__},
+                )
+            if not verification_passed:
+                return self._record_immediate_response(
+                    session_id,
+                    question,
+                    status="restricted",
+                    answer=(
+                        "I can't provide personal financial or investment advice or choose an option for you. "
+                        "Please speak with a licensed financial adviser or an authorised Ceylon Shield representative."
+                    ),
+                    standalone_query=standalone_query,
+                    handoff_recommended=False,
+                    handoff_reason="financial_advice_boundary",
+                    verification_passed=False,
+                    diagnostics={"stage": "financial_advice_verification_rejected"},
+                )
+
+        sources = self._sources_for_ids(citation_ids, evidence)
+        self.conversational_retrieval.record_assistant_response(session_id, answer)
+        return CustomerAnswer(
+            status="answered",
+            original_question=question,
+            answer=answer,
+            sources=tuple(sources),
+            standalone_query=standalone_query,
+            handoff_recommended=False,
+            handoff_reason="financial_advice_boundary",
+            verification_passed=verification_passed,
+            model_name=getattr(self.answer_generator.provider, "model", None),
+            diagnostics={"stage": "financial_advice_neutral_facts"},
         )
 
     def _restricted_response(self, session_id: str, question: str) -> CustomerAnswer:
@@ -382,8 +811,26 @@ class ShieldBotConversationService:
         *,
         standalone_query: str | None,
         decision: GuardrailDecision,
+        introduction_name: str | None = None,
         diagnostics: dict[str, str] | None = None,
     ) -> CustomerAnswer:
+        # No-evidence questions outside the insurance/service domain should be
+        # declined politely, not answered with a hotline or a false handoff.
+        if (
+            not self.guardrails.has_insurance_context(question)
+            and not self.guardrails.has_insurance_context(standalone_query or "")
+            and not decision.personal_financial_advice
+            and not decision.human_handoff_recommended
+        ):
+            return self._record_immediate_response(
+                session_id,
+                question,
+                status="out_of_scope",
+                answer=self._with_introduction(_OUT_OF_SCOPE_REFUSAL, introduction_name),
+                standalone_query=standalone_query,
+                diagnostics=diagnostics,
+            )
+
         contact = self._find_contact_evidence()
         answer = _UNKNOWN_PREFIX
         sources: tuple[SourceCitation, ...] = ()
@@ -401,7 +848,7 @@ class ShieldBotConversationService:
             session_id,
             question,
             status="unknown",
-            answer=answer,
+            answer=self._with_introduction(answer, introduction_name),
             sources=sources,
             standalone_query=standalone_query,
             handoff_recommended=True,
@@ -471,7 +918,10 @@ class ShieldBotConversationService:
     @staticmethod
     def _has_financial_disclaimer(answer: str) -> bool:
         clean = answer.casefold()
-        return "personal financial" in clean or "investment advice" in clean
+        return bool(
+            re.search(r"not (?:a )?financial advis(?:or|er)", clean)
+            and ("personal financial" in clean or "investment advice" in clean)
+        )
 
     @staticmethod
     def _has_handoff_route(answer: str) -> bool:

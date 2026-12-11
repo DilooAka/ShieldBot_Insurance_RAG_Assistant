@@ -33,18 +33,45 @@ Rules:
    - clarification_question: string or null
 """
 
-_CONTEXTUAL_PATTERNS = (
+_FOLLOW_UP_START_PATTERNS = (
     r"^\s*(what about|how about|and what about|and for|what if|how much for|"
     r"what is it for|which one|the other|same for|also for)\b",
-    r"\b(it|they|them|that|those|this|these|there|same|other one|both)\b",
+)
+_CONTEXT_REFERENCE_PATTERN = re.compile(
+    r"\b(it|they|them|that|those|this|these|there|same|other one|both)\b", re.I
+)
+_SELF_CONTAINED_SUBJECT_PATTERN = re.compile(
+    r"\b(insurance|insurer|policy|premium|claim|claims|coverage|cover|covered|"
+    r"travel guard|health shield|life secure|smart saver|home protect|motor shield|"
+    r"motorshield|japan|vehicle|car|hospital|baggage|luggage|maternity)\b",
+    re.I,
+)
+_QUESTION_INTENT_PATTERN = re.compile(
+    r"\b(what|which|how|does|do|is|are|can|when|where|will|should)\b", re.I
 )
 
 
 def _looks_context_dependent(question: str) -> bool:
-    text = question.strip().casefold()
+    """Recognise follow-up fragments without mistaking every pronoun for one.
+
+    A pronoun in a complete question such as "Which Travel Guard plan do I
+    need and how much is it?" is locally resolvable from that same sentence.
+    A fragment such as "What about Platinum?" still requires history.
+    """
+    text = " ".join(question.strip().casefold().split())
     if not text:
         return False
-    return any(re.search(pattern, text) for pattern in _CONTEXTUAL_PATTERNS) or len(text.split()) <= 2
+    if len(text.split()) <= 2:
+        return True
+    if any(re.search(pattern, text, re.I) for pattern in _FOLLOW_UP_START_PATTERNS):
+        return True
+    if (
+        len(text.split()) >= 6
+        and _SELF_CONTAINED_SUBJECT_PATTERN.search(text)
+        and _QUESTION_INTENT_PATTERN.search(text)
+    ):
+        return False
+    return bool(_CONTEXT_REFERENCE_PATTERN.search(text))
 
 
 class QueryRewriter:
