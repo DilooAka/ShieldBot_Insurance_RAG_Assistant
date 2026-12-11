@@ -3,6 +3,7 @@
 > A document-grounded conversational assistant for customer insurance enquiries, built around the knowledge domain of **Ceylon Shield Insurance PLC**, a fictional insurer.
 
 **Documentation date:** 10 December 2026
+
 **Release designation:** **Release Candidate — Local Validation**  
 **Production approval:** **Not granted**
 
